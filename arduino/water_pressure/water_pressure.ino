@@ -18,8 +18,8 @@
 // CNC Shield Pin Definitions
 #define MOTORY_PIN_STEP 3
 #define MOTORY_PIN_DIR 6
-#define MOTORZ_PIN_STEP 4
-#define MOTORZ_PIN_DIR 7
+#define MOTORX_PIN_STEP 2
+#define MOTORX_PIN_DIR 5
 #define ENABLE_PIN 8 // CNC Shield Enable (Active LOW)
 #define STEERING_INNER_FACTOR 0.25 // Inner wheel speed/step factor for smooth pivot/curve turns (25%)
 
@@ -139,7 +139,7 @@ const unsigned long status_interval = 500; // print status every 500ms for respo
 
 // Create AccelStepper instances
 AccelStepper stepperY(AccelStepper::DRIVER, MOTORY_PIN_STEP, MOTORY_PIN_DIR);
-AccelStepper stepperZ(AccelStepper::DRIVER, MOTORZ_PIN_STEP, MOTORZ_PIN_DIR);
+AccelStepper stepperX(AccelStepper::DRIVER, MOTORX_PIN_STEP, MOTORX_PIN_DIR);
 
 // State Machine Variables (volatile because they are accessed in ISR / main loop)
 enum RobotState { IDLE, M_FWD_1, TURN_R_1, M_STRK_1, TURN_R_2, M_FWD_2, TURN_L_1, M_STRK_2, TURN_L_2, COMPLETED, IMU_TURN };
@@ -160,7 +160,7 @@ volatile bool steeringActive = false;
 volatile char steeringMotor = ' ';
 volatile long steeringEndPos = 0;
 volatile bool steerStopY = false;
-volatile bool steerStopZ = false;
+volatile bool steerStopX = false;
 
 // Cached Wi-Fi variables
 int currentWifiStatus = WL_DISCONNECTED;
@@ -190,7 +190,7 @@ void startIMUTurn(float deltaAngleDeg, RobotState nextState);
 void timer_callback(timer_callback_args_t *p_args) {
   // Execute step pulse calculations for Y and Z locomotion motors if not paused by steering hold
   if (!steerStopY) stepperY.run();
-  if (!steerStopZ) stepperZ.run();
+  if (!steerStopX) stepperX.run();
 }
 
 // Initialize BNO085 in UART RVC mode via Serial1 (pins 0=RX, 1=TX on Uno R4)
@@ -224,8 +224,8 @@ void setup() {
   // Configure Stepper Pins as OUTPUT explicitly
   pinMode(MOTORY_PIN_STEP, OUTPUT);
   pinMode(MOTORY_PIN_DIR, OUTPUT);
-  pinMode(MOTORZ_PIN_STEP, OUTPUT);
-  pinMode(MOTORZ_PIN_DIR, OUTPUT);
+  pinMode(MOTORX_PIN_STEP, OUTPUT);
+  pinMode(MOTORX_PIN_DIR, OUTPUT);
 
   // Initialize BNO085 in UART RVC mode on Serial1 (Pin 0 = RX, Pin 1 = TX)
   // The BNO085 must be wired in RVC/Vacuum mode: PS1=HIGH, PS0=LOW, UART TX -> Arduino Pin 0 (RX)
@@ -243,7 +243,7 @@ void setup() {
 
   // Reset positions
   stepperY.setCurrentPosition(0);
-  stepperZ.setCurrentPosition(0);
+  stepperX.setCurrentPosition(0);
 
   // Setup the hardware timer interrupt for smooth step execution
   setupTimer();
@@ -300,7 +300,7 @@ void processIMUHeadingCorrection() {
       if (passed180 && absDiff <= TURN_DONE_DEG) {
         passed180 = false;
         stepperY.stop();
-        stepperZ.stop();
+        stepperX.stop();
         setSteeringSpeeds(1.0, 1.0);
         performing360Turn = false;
         robotState = IDLE;
@@ -311,7 +311,7 @@ void processIMUHeadingCorrection() {
     } else {
       if (absDiff <= TURN_DONE_DEG) {
         stepperY.stop();
-        stepperZ.stop();
+        stepperX.stop();
         setSteeringSpeeds(1.0, 1.0);
         // Note: targetHeadingDegrees is NOT set here. processRobotState() will
         // immediately assign the correct ABSOLUTE heading for the next straight move.
@@ -332,7 +332,7 @@ void processIMUHeadingCorrection() {
   if (imuHeadingLock && (autoRunning || isManualJoggingStraight)) {
     static bool decelSyncDone = false;
     bool yDone = (stepperY.distanceToGo() == 0);
-    bool zDone = (stepperZ.distanceToGo() == 0);
+    bool zDone = (stepperX.distanceToGo() == 0);
 
     if (yDone && zDone) {
       // Both motors stopped naturally — clean end of pass
@@ -343,16 +343,16 @@ void processIMUHeadingCorrection() {
     } else if (yDone != zDone) {
       // With decel sync, this should rarely trigger. But if one skips a step:
       stepperY.stop();
-      stepperZ.stop();
+      stepperX.stop();
       pidIntegral = 0.0;
       isManualJoggingStraight = false;
       decelSyncDone = false;
       Serial.print("PI SYNC STOP (failsafe): Y distToGo="); Serial.print(stepperY.distanceToGo());
-      Serial.print(" Z distToGo="); Serial.println(stepperZ.distanceToGo());
+      Serial.print(" Z distToGo="); Serial.println(stepperX.distanceToGo());
 
     } else {
       long distY = abs(stepperY.distanceToGo());
-      long distZ = abs(stepperZ.distanceToGo());
+      long distZ = abs(stepperX.distanceToGo());
       long maxDist = max(distY, distZ);
 
       // Deceleration typically requires ~500 steps (v^2/2a = 1000^2 / 2000 = 500).
@@ -363,15 +363,35 @@ void processIMUHeadingCorrection() {
         if (!decelSyncDone) {
           long avgDist = (distY + distZ) / 2;
           stepperY.move(stepperY.distanceToGo() > 0 ? avgDist : -avgDist);
-          stepperZ.move(stepperZ.distanceToGo() > 0 ? avgDist : -avgDist);
+          stepperX.move(stepperX.distanceToGo() > 0 ? avgDist : -avgDist);
           stepperY.setMaxSpeed(config.maxSpeed);
-          stepperZ.setMaxSpeed(config.maxSpeed);
+          stepperX.setMaxSpeed(config.maxSpeed);
           decelSyncDone = true;
           Serial.println("PI: Decel sync engaged. Swerve prevented.");
         }
       } else {
         decelSyncDone = false;
         
+        // CONTINUOUS STEP CONCILIATOR
+        // The PI controller alters motor speeds, which causes their remaining distance targets
+        // to drift apart over time. If a wheel struggles/slips, the PI fixes the heading by
+        // delaying the other wheel, but AccelStepper's fixed target would still demand the lost steps later.
+        // By continuously averaging their remaining distance, the robot's geometric center perfectly
+        // targets the correct distance, gracefully absorbing and distributing any lost or delayed steps!
+        static unsigned long lastConciliateTime = 0;
+        if (millis() - lastConciliateTime > 500) {
+          lastConciliateTime = millis();
+          if (abs(distY - distZ) > 50) {
+            long avgDist = (distY + distZ) / 2;
+            stepperY.move(stepperY.distanceToGo() > 0 ? avgDist : -avgDist);
+            stepperX.move(stepperX.distanceToGo() > 0 ? avgDist : -avgDist);
+            Serial.print("PI CONCILIATOR: Re-aligned steps. Gap was ");
+            Serial.print(abs(distY - distZ));
+            Serial.print(" steps. New target: ");
+            Serial.println(avgDist);
+          }
+        }
+
         // Both still running in cruise phase — apply PI correction
         unsigned long now = millis();
         float dt = (now - lastPidTime) / 1000.0f;
@@ -391,7 +411,7 @@ void processIMUHeadingCorrection() {
         float factorZ = constrain(1.0f + correction, 0.3f, 1.7f);
 
         stepperY.setMaxSpeed(config.maxSpeed * factorY);
-        stepperZ.setMaxSpeed(config.maxSpeed * factorZ);
+        stepperX.setMaxSpeed(config.maxSpeed * factorZ);
       }
     }
   }
@@ -413,8 +433,8 @@ void startIMUTurn(float deltaAngleDeg, RobotState nextState) {
     setSteeringSpeeds(TURN_FAST_SPEED, TURN_FAST_SPEED);
     long turnDirection = (deltaAngleDeg > 0) ? 1 : -1;
     long maxTurnSteps = 50000; // Safe upper bound for steps while monitoring IMU heading
-    stepperY.moveTo(turnDirection * maxTurnSteps);
-    stepperZ.moveTo(turnDirection * maxTurnSteps);
+    stepperY.move(turnDirection * maxTurnSteps);
+    stepperX.move(turnDirection * maxTurnSteps);
     
     Serial.print("IMU TURN: Starting turn of "); Serial.print(deltaAngleDeg);
     Serial.print(" deg. Start heading="); Serial.print(imu360StartHeading);
@@ -423,14 +443,54 @@ void startIMUTurn(float deltaAngleDeg, RobotState nextState) {
     // Open loop fallback using step counts if IMU is not present
     setSteeringSpeeds(0.5, 0.5);
     long steps = (deltaAngleDeg / 90.0) * config.turnSteps90;
-    stepperY.moveTo(steps);
-    stepperZ.moveTo(steps);
+    stepperY.move(steps);
+    stepperX.move(steps);
     robotState = nextState;
   }
 }
 
 
 
+
+// Measurement Tool Variables
+volatile bool measureAreaActive = false;
+volatile bool measureStraightActive = false;
+volatile float measuredLengthCm = 0.0;
+volatile float measuredWidthCm = 0.0;
+volatile float measuredStraightCm = 0.0;
+volatile float measureStartHeading = 0.0;
+volatile long measureLastMotorY = 0;
+volatile long measureLastMOTORX = 0;
+
+void processMeasurements() {
+  long curY = stepperY.currentPosition();
+  long curZ = stepperX.currentPosition();
+  long dY = curY - measureLastMotorY;
+  long dZ = curZ - measureLastMOTORX;
+  measureLastMotorY = curY;
+  measureLastMOTORX = curZ;
+
+  if (dY == 0 && dZ == 0) return;
+
+  // Z is inverted, so forward is dY > 0 and dZ < 0
+  float dSteps = (dY - dZ) / 2.0; 
+  float dCm = dSteps / (float)config.eSteps;
+
+  if (measureAreaActive) {
+    float diff = normalizeAngleDeg(currentYawDegrees - measureStartHeading);
+    // If facing roughly along the starting axis (0 or 180 deg) -> Length
+    // If facing roughly perpendicular (+/- 90 deg) -> Width
+    float absDiff = abs(diff);
+    if (absDiff < 45.0 || absDiff > 135.0) {
+      measuredLengthCm += abs(dCm);
+    } else {
+      measuredWidthCm += abs(dCm);
+    }
+  }
+  if (measureStraightActive) {
+    measuredStraightCm += abs(dCm);
+  }
+}
 
 void loop() {
   // 1a. Drain IMU events aggressively to prevent Qwiic Wire1 FIFO overrun
@@ -446,6 +506,9 @@ void loop() {
 
   // 1d. Check and process active steering nudges
   checkSteeringNudge();
+
+  // 1e. Update measurements
+  processMeasurements();
 
   unsigned long now = millis();
 
@@ -592,16 +655,16 @@ void applyMotorSettings() {
   // Locomotion Steppers Y and Z
   stepperY.setMaxSpeed(config.maxSpeed);
   stepperY.setAcceleration(config.acceleration);
-  stepperZ.setMaxSpeed(config.maxSpeed);
-  stepperZ.setAcceleration(config.acceleration);
+  stepperX.setMaxSpeed(config.maxSpeed);
+  stepperX.setAcceleration(config.acceleration);
 }
 
 // Helper to set temporary steering speeds and accelerations for curve/pivot turns
 void setSteeringSpeeds(float speedYFactor, float speedZFactor) {
   stepperY.setMaxSpeed(config.maxSpeed * speedYFactor);
   stepperY.setAcceleration(config.acceleration * speedYFactor);
-  stepperZ.setMaxSpeed(config.maxSpeed * speedZFactor);
-  stepperZ.setAcceleration(config.acceleration * speedZFactor);
+  stepperX.setMaxSpeed(config.maxSpeed * speedZFactor);
+  stepperX.setAcceleration(config.acceleration * speedZFactor);
 }
 
 // Check and process active steering nudges (restoring full speed once the nudge distance is covered)
@@ -630,8 +693,8 @@ void checkSteeringNudge() {
       }
     }
     else if (steeringMotor == 'Z') {
-      long current = stepperZ.currentPosition();
-      long dist = stepperZ.distanceToGo();
+      long current = stepperX.currentPosition();
+      long dist = stepperX.distanceToGo();
       
       // Z is mirrored, so moving forward means dist is negative
       bool movingForward = (dist < 0);
@@ -646,8 +709,8 @@ void checkSteeringNudge() {
       }
       
       if (done) {
-        stepperZ.setMaxSpeed(config.maxSpeed);
-        stepperZ.setAcceleration(config.acceleration);
+        stepperX.setMaxSpeed(config.maxSpeed);
+        stepperX.setAcceleration(config.acceleration);
         steeringActive = false;
         Serial.println("STEERING: Right steer complete. Z returned to full speed.");
       }
@@ -763,11 +826,11 @@ void processRobotState() {
       return;
     }
 
-    if (stepperY.distanceToGo() == 0 && stepperZ.distanceToGo() == 0) {
+    if (stepperY.distanceToGo() == 0 && stepperX.distanceToGo() == 0) {
       setSteeringSpeeds(1.0, 1.0);
       steeringActive = false;
       stepperY.setCurrentPosition(0);
-      stepperZ.setCurrentPosition(0);
+      stepperX.setCurrentPosition(0);
 
       long fwdSteps = (long)(config.areaLength * config.eSteps);
       long strokeSteps = (long)(config.strokeSize * config.eSteps);
@@ -783,7 +846,7 @@ void processRobotState() {
             lastPidTime = millis();
           }
           stepperY.moveTo(fwdSteps);
-          stepperZ.moveTo(-fwdSteps);
+          stepperX.moveTo(-fwdSteps);
           robotState = M_FWD_1;
           Serial.println("SEQ: Forward pass started.");
           break;
@@ -802,7 +865,7 @@ void processRobotState() {
             lastPidTime = millis();
           }
           stepperY.moveTo(strokeSteps);
-          stepperZ.moveTo(-strokeSteps);
+          stepperX.moveTo(-strokeSteps);
           accumulatedWidth += config.strokeSize;
           robotState = M_STRK_1;
           Serial.println("SEQ: Stroke 1 started.");
@@ -821,7 +884,7 @@ void processRobotState() {
             lastPidTime = millis();
           }
           stepperY.moveTo(fwdSteps);
-          stepperZ.moveTo(-fwdSteps);
+          stepperX.moveTo(-fwdSteps);
           robotState = M_FWD_2;
           Serial.println("SEQ: Return pass started.");
           break;
@@ -840,7 +903,7 @@ void processRobotState() {
             lastPidTime = millis();
           }
           stepperY.moveTo(strokeSteps);
-          stepperZ.moveTo(-strokeSteps);
+          stepperX.moveTo(-strokeSteps);
           accumulatedWidth += config.strokeSize;
           robotState = M_STRK_2;
           Serial.println("SEQ: Stroke 2 started.");
@@ -855,7 +918,7 @@ void processRobotState() {
       }
     }
   } else {
-    if (stepperY.distanceToGo() == 0 && stepperZ.distanceToGo() == 0) {
+    if (stepperY.distanceToGo() == 0 && stepperX.distanceToGo() == 0) {
       digitalWrite(ENABLE_PIN, HIGH);
     }
   }
@@ -889,7 +952,7 @@ void handleSerialCommands() {
       autoRunning = false;
       // Stop all motors gracefully
       stepperY.stop();
-      stepperZ.stop();
+      stepperX.stop();
       digitalWrite(ENABLE_PIN, HIGH); // Disable
       Serial.println("SUCCESS: System stopped.");
     }
@@ -900,8 +963,8 @@ void handleSerialCommands() {
     else if (input.equals("CLEAR")) {
       clearCredentials();
     }
-    else if (input.equals("RESET")) {
-      Serial.println("SUCCESS: Resetting system...");
+    else if (input.equals("REBOOT")) {
+      Serial.println("SUCCESS: Rebooting system...");
       delay(500);
       NVIC_SystemReset();
     }
@@ -913,7 +976,7 @@ void handleSerialCommands() {
         steerStopY = (state == 1);
         Serial.print("SUCCESS: Steer Left "); Serial.println(state == 1 ? "Active" : "Inactive");
       } else if (dir == 'R') {
-        steerStopZ = (state == 1);
+        steerStopX = (state == 1);
         Serial.print("SUCCESS: Steer Right "); Serial.println(state == 1 ? "Active" : "Inactive");
       }
     }
@@ -932,23 +995,23 @@ void handleSerialCommands() {
             Serial.print("SUCCESS: Jogging Y: "); Serial.println(steps);
           } else if (motor == 'Z') {
             setSteeringSpeeds(1.0, 1.0);
-            stepperZ.move(steps);
+            stepperX.move(steps);
             Serial.print("SUCCESS: Jogging Z: "); Serial.println(steps);
           } else if (motor == 'F') {
             if (imuPresent) { updateIMU(); targetHeadingDegrees = currentYawDegrees; imuHeadingLock = true; isManualJoggingStraight = true; }
             setSteeringSpeeds(1.0, 1.0);
             stepperY.move(steps);
-            stepperZ.move(-steps);
+            stepperX.move(-steps);
             Serial.print("SUCCESS: Jogging Forward/Backward: "); Serial.println(steps);
           } else if (motor == 'B') {
             if (imuPresent) { updateIMU(); targetHeadingDegrees = currentYawDegrees; imuHeadingLock = true; isManualJoggingStraight = true; }
             setSteeringSpeeds(1.0, 1.0);
             stepperY.move(-steps);
-            stepperZ.move(steps);
+            stepperX.move(steps);
             Serial.print("SUCCESS: Jogging Backward: "); Serial.println(steps);
           } else if (motor == 'L') {
             // Check if Y and Z are currently moving
-            if (stepperY.distanceToGo() != 0 || stepperZ.distanceToGo() != 0) {
+            if (stepperY.distanceToGo() != 0 || stepperX.distanceToGo() != 0) {
               // Steer Left: slow down Y for a few steps
               long steerSteps = 800; // number of steps for steering nudge
               long dir = (stepperY.distanceToGo() > 0) ? 1 : -1;
@@ -967,7 +1030,7 @@ void handleSerialCommands() {
               // If not moving, start moving Forward but with Left steering applied from start
               setSteeringSpeeds(STEERING_INNER_FACTOR, 1.0);
               stepperY.move(steps * STEERING_INNER_FACTOR);
-              stepperZ.move(-steps);
+              stepperX.move(-steps);
               
               steeringActive = true;
               steeringMotor = 'Y';
@@ -977,30 +1040,30 @@ void handleSerialCommands() {
             Serial.print("SUCCESS: Jogging Turn Left: "); Serial.println(steps);
           } else if (motor == 'R') {
             // Check if Y and Z are currently moving
-            if (stepperY.distanceToGo() != 0 || stepperZ.distanceToGo() != 0) {
+            if (stepperY.distanceToGo() != 0 || stepperX.distanceToGo() != 0) {
               // Steer Right: slow down Z for a few steps
               long steerSteps = 800; // number of steps for steering nudge
-              long dir = (stepperZ.distanceToGo() > 0) ? 1 : -1;
-              long distanceLeft = abs(stepperZ.distanceToGo());
+              long dir = (stepperX.distanceToGo() > 0) ? 1 : -1;
+              long distanceLeft = abs(stepperX.distanceToGo());
               long actualSteerSteps = min(steerSteps, distanceLeft);
               
               if (actualSteerSteps > 50) {
                 steeringActive = true;
                 steeringMotor = 'Z';
-                steeringEndPos = stepperZ.currentPosition() + (dir * actualSteerSteps);
-                stepperZ.setMaxSpeed(config.maxSpeed * STEERING_INNER_FACTOR);
-                stepperZ.setAcceleration(config.acceleration * STEERING_INNER_FACTOR);
+                steeringEndPos = stepperX.currentPosition() + (dir * actualSteerSteps);
+                stepperX.setMaxSpeed(config.maxSpeed * STEERING_INNER_FACTOR);
+                stepperX.setAcceleration(config.acceleration * STEERING_INNER_FACTOR);
                 Serial.print("STEERING: Slowed down Z for "); Serial.print(actualSteerSteps); Serial.println(" steps.");
               }
             } else {
               // If not moving, start moving Forward but with Right steering applied from start
               setSteeringSpeeds(1.0, STEERING_INNER_FACTOR);
               stepperY.move(steps);
-              stepperZ.move(-steps * STEERING_INNER_FACTOR);
+              stepperX.move(-steps * STEERING_INNER_FACTOR);
               
               steeringActive = true;
               steeringMotor = 'Z';
-              steeringEndPos = stepperZ.currentPosition() - min(800L, (long)(steps * STEERING_INNER_FACTOR));
+              steeringEndPos = stepperX.currentPosition() - min(800L, (long)(steps * STEERING_INNER_FACTOR));
               Serial.print("STEERING: Start forward and steer Right for "); Serial.print(min(800L, (long)(steps * STEERING_INNER_FACTOR))); Serial.println(" steps.");
             }
             Serial.print("SUCCESS: Jogging Turn Right: "); Serial.println(steps);
@@ -1014,7 +1077,7 @@ void handleSerialCommands() {
             } else {
               setSteeringSpeeds(0.5, 0.5);
               stepperY.move(config.turnSteps90 * 4);
-              stepperZ.move(config.turnSteps90 * 4);
+              stepperX.move(config.turnSteps90 * 4);
               Serial.print("SUCCESS: Jogging Open-Loop 360 Turn: "); Serial.println(config.turnSteps90 * 4);
             }
           }
@@ -1040,22 +1103,19 @@ void handleSerialCommands() {
         tryWifiConnect();
       }
     }
-    else if (input == "IMU:RESCAN") {
-      // Runtime IMU re-init without reboot - restarts Serial1 RVC stream
-      Serial.println("IMU RESCAN: Re-initializing BNO085 RVC on Serial1...");
-      imuPresent = false;
-      Serial1.end();
-      delay(200);
-      Serial1.begin(115200);
-      delay(200);
-      if (rvc.begin(&Serial1)) {
-        Serial.println("IMU RESCAN SUCCESS: BNO085 RVC running on Serial1.");
-        imuPresent = true;
-      } else {
-        // Keep optimistic - data may start flowing after a moment
-        Serial.println("IMU RESCAN: Serial1 restarted. Waiting for first RVC packet...");
-        imuPresent = true;
-      }
+    else if (input == "RESET") {
+      Serial.println("SYSTEM RESET: Stopping and clearing all state.");
+      autoRunning = false;
+      stepperY.stop();
+      stepperX.stop();
+      setSteeringSpeeds(1.0, 1.0);
+      robotState = IDLE;
+      isManualJoggingStraight = false;
+      imuHeadingLock = false;
+      performing360Turn = false;
+      accumulatedWidth = 0.0;
+      headLaps = 0;
+      digitalWrite(ENABLE_PIN, HIGH);
     }
     else if (input.startsWith("CONFIG:")) {
       int p[7];
@@ -1163,7 +1223,7 @@ void handleHttpClient() {
                     if (dir == 'L') {
                       steerStopY = (state == 1);
                     } else if (dir == 'R') {
-                      steerStopZ = (state == 1);
+                      steerStopX = (state == 1);
                     }
                     
                     client.println("HTTP/1.1 200 OK");
@@ -1197,20 +1257,20 @@ void handleHttpClient() {
                         stepperY.move(steps);
                       } else if (motor == 'Z') {
                         setSteeringSpeeds(1.0, 1.0);
-                        stepperZ.move(steps);
+                        stepperX.move(steps);
                       } else if (motor == 'F') {
                         if (imuPresent) { updateIMU(); targetHeadingDegrees = currentYawDegrees; imuHeadingLock = true; isManualJoggingStraight = true; }
                         setSteeringSpeeds(1.0, 1.0);
                         stepperY.move(steps);
-                        stepperZ.move(-steps);
+                        stepperX.move(-steps);
                       } else if (motor == 'B') {
                         if (imuPresent) { updateIMU(); targetHeadingDegrees = currentYawDegrees; imuHeadingLock = true; isManualJoggingStraight = true; }
                         setSteeringSpeeds(1.0, 1.0);
                         stepperY.move(-steps);
-                        stepperZ.move(steps);
+                        stepperX.move(steps);
                       } else if (motor == 'L') {
                         // Check if Y and Z are currently moving
-                        if (stepperY.distanceToGo() != 0 || stepperZ.distanceToGo() != 0) {
+                        if (stepperY.distanceToGo() != 0 || stepperX.distanceToGo() != 0) {
                           // Steer Left: slow down Y for a few steps
                           long steerSteps = 800; // number of steps for steering nudge
                           long dir = (stepperY.distanceToGo() > 0) ? 1 : -1;
@@ -1228,7 +1288,7 @@ void handleHttpClient() {
                           // If not moving, start moving Forward but with Left steering applied from start
                           setSteeringSpeeds(STEERING_INNER_FACTOR, 1.0);
                           stepperY.move(steps * STEERING_INNER_FACTOR);
-                          stepperZ.move(-steps);
+                          stepperX.move(-steps);
                           
                           steeringActive = true;
                           steeringMotor = 'Y';
@@ -1236,39 +1296,70 @@ void handleHttpClient() {
                         }
                       } else if (motor == 'R') {
                         // Check if Y and Z are currently moving
-                        if (stepperY.distanceToGo() != 0 || stepperZ.distanceToGo() != 0) {
+                        if (stepperY.distanceToGo() != 0 || stepperX.distanceToGo() != 0) {
                           // Steer Right: slow down Z for a few steps
                           long steerSteps = 800; // number of steps for steering nudge
-                          long dir = (stepperZ.distanceToGo() > 0) ? 1 : -1;
-                          long distanceLeft = abs(stepperZ.distanceToGo());
+                          long dir = (stepperX.distanceToGo() > 0) ? 1 : -1;
+                          long distanceLeft = abs(stepperX.distanceToGo());
                           long actualSteerSteps = min(steerSteps, distanceLeft);
                           
                           if (actualSteerSteps > 50) {
                             steeringActive = true;
                             steeringMotor = 'Z';
-                            steeringEndPos = stepperZ.currentPosition() + (dir * actualSteerSteps);
-                            stepperZ.setMaxSpeed(config.maxSpeed * STEERING_INNER_FACTOR);
-                            stepperZ.setAcceleration(config.acceleration * STEERING_INNER_FACTOR);
+                            steeringEndPos = stepperX.currentPosition() + (dir * actualSteerSteps);
+                            stepperX.setMaxSpeed(config.maxSpeed * STEERING_INNER_FACTOR);
+                            stepperX.setAcceleration(config.acceleration * STEERING_INNER_FACTOR);
                           }
                         } else {
                           // If not moving, start moving Forward but with Right steering applied from start
                           setSteeringSpeeds(1.0, STEERING_INNER_FACTOR);
                           stepperY.move(steps);
-                          stepperZ.move(-steps * STEERING_INNER_FACTOR);
+                          stepperX.move(-steps * STEERING_INNER_FACTOR);
                           
                           steeringActive = true;
                           steeringMotor = 'Z';
-                          steeringEndPos = stepperZ.currentPosition() - min(800L, (long)(steps * STEERING_INNER_FACTOR));
+                          steeringEndPos = stepperX.currentPosition() - min(800L, (long)(steps * STEERING_INNER_FACTOR));
                         }
                       } else if (motor == 'A') {
                         if (imuPresent) {
                           performing360Turn = true;
-                          autoRunning = true;
                           startIMUTurn(360.0, IDLE);
                         } else {
                           setSteeringSpeeds(0.5, 0.5);
                           stepperY.move(config.turnSteps90 * 4);
-                          stepperZ.move(config.turnSteps90 * 4);
+                          stepperX.move(config.turnSteps90 * 4);
+                        }
+                      } else if (motor == 'Q') {
+                        if (imuPresent) {
+                          startIMUTurn(-90.0, IDLE);
+                        } else {
+                          setSteeringSpeeds(0.5, 0.5);
+                          stepperY.move(-config.turnSteps90);
+                          stepperX.move(-config.turnSteps90);
+                        }
+                      } else if (motor == 'E') {
+                        if (imuPresent) {
+                          startIMUTurn(90.0, IDLE);
+                        } else {
+                          setSteeringSpeeds(0.5, 0.5);
+                          stepperY.move(config.turnSteps90);
+                          stepperX.move(config.turnSteps90);
+                        }
+                      } else if (motor == 'Z') {
+                        if (imuPresent) {
+                          startIMUTurn(-180.0, IDLE);
+                        } else {
+                          setSteeringSpeeds(0.5, 0.5);
+                          stepperY.move(-config.turnSteps90 * 2);
+                          stepperX.move(-config.turnSteps90 * 2);
+                        }
+                      } else if (motor == 'C') {
+                        if (imuPresent) {
+                          startIMUTurn(180.0, IDLE);
+                        } else {
+                          setSteeringSpeeds(0.5, 0.5);
+                          stepperY.move(config.turnSteps90 * 2);
+                          stepperX.move(config.turnSteps90 * 2);
                         }
                       }
                       client.println("HTTP/1.1 200 OK");
@@ -1298,19 +1389,61 @@ void handleHttpClient() {
                     client.println("{\"status\":\"error\",\"message\":\"Invalid jog path\"}");
                   }
                 }
-                else if (requestHeader.startsWith("GET /api/imu/rescan") || requestHeader.startsWith("POST /api/imu/rescan")) {
-                  performIMUProbe();
+                else if (requestHeader.startsWith("POST /api/measure/area")) {
+                  measureAreaActive = true;
+                  measureStraightActive = false;
+                  measuredLengthCm = 0.0;
+                  measuredWidthCm = 0.0;
+                  measureStartHeading = currentYawDegrees;
+                  client.println("HTTP/1.1 200 OK");
+                  client.println("Content-Type: application/json");
+                  client.println("Access-Control-Allow-Origin: *");
+                  client.println("Connection: close");
+                  client.println();
+                  client.println("{\"status\":\"ok\",\"message\":\"Area Measurement Started\"}");
+                }
+                else if (requestHeader.startsWith("POST /api/measure/straight")) {
+                  measureStraightActive = true;
+                  measureAreaActive = false;
+                  measuredStraightCm = 0.0;
+                  client.println("HTTP/1.1 200 OK");
+                  client.println("Content-Type: application/json");
+                  client.println("Access-Control-Allow-Origin: *");
+                  client.println("Connection: close");
+                  client.println();
+                  client.println("{\"status\":\"ok\",\"message\":\"Straight Measurement Started\"}");
+                }
+                else if (requestHeader.startsWith("POST /api/reset")) {
+                  autoRunning = false;
+                  stepperY.stop();
+                  stepperX.stop();
+                  setSteeringSpeeds(1.0, 1.0);
+                  robotState = IDLE;
+                  isManualJoggingStraight = false;
+                  imuHeadingLock = false;
+                  performing360Turn = false;
+                  accumulatedWidth = 0.0;
+                  headLaps = 0;
+                  digitalWrite(ENABLE_PIN, HIGH);
 
                   client.println("HTTP/1.1 200 OK");
                   client.println("Content-Type: application/json");
                   client.println("Access-Control-Allow-Origin: *");
                   client.println("Connection: close");
                   client.println();
-                  if (imuPresent) {
-                    client.println("{\"status\":\"ok\",\"message\":\"IMU Detected and Initialized!\"}");
-                  } else {
-                    client.println("{\"status\":\"error\",\"message\":\"IMU probe failed. Operating in open-loop mode.\"}");
-                  }
+                  client.println("{\"status\":\"ok\",\"message\":\"Process Reset\"}");
+                }
+                else if (requestHeader.startsWith("POST /api/unlock_yaw")) {
+                  imuHeadingLock = false;
+                  isManualJoggingStraight = false;
+                  setSteeringSpeeds(1.0, 1.0); // Remove any PI speed limits
+                  
+                  client.println("HTTP/1.1 200 OK");
+                  client.println("Content-Type: application/json");
+                  client.println("Access-Control-Allow-Origin: *");
+                  client.println("Connection: close");
+                  client.println();
+                  client.println("{\"status\":\"ok\",\"message\":\"Yaw Lock Released\"}");
                 }
                 // POST Operations
                 else if (requestHeader.startsWith("POST /api/start")) {
@@ -1331,7 +1464,7 @@ void handleHttpClient() {
                 else if (requestHeader.startsWith("POST /api/stop")) {
                   autoRunning = false;
                   stepperY.stop();
-                  stepperZ.stop();
+                  stepperX.stop();
                   digitalWrite(ENABLE_PIN, HIGH);
                   client.println("HTTP/1.1 200 OK");
                   client.println("Content-Type: application/json");
@@ -1543,22 +1676,23 @@ void getStatusJson(char* buf, int maxLen) {
   const char* currentSSID = (wifiStatus == WL_AP_LISTENING || wifiStatus == WL_AP_CONNECTED) ? AP_SSID : (has_wifi_config ? config.ssid : "");
 
   snprintf(buf, maxLen, 
-    "{\"state\":\"%s\",\"accumulatedWidth\":%.2f,\"areaWidth\":%.2f,\"areaLength\":%.2f,\"strokeSize\":%.2f,\"eSteps\":%.2f,\"turnSteps90\":%ld,\"nozzlePos\":%ld,\"robotX\":%ld,\"robotY\":%ld,\"stepsToMoveHead\":%ld,\"maxSpeed\":%.1f,\"maxSpeedHead\":%.1f,\"wifi_status\":%d,\"ip_address\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"forceAP\":%d,\"imuPresent\":%d,\"yaw\":%.2f}",
-    stateStr, accumulatedWidth, config.areaWidth, config.areaLength, config.strokeSize, config.eSteps, config.turnSteps90, 0L, stepperY.currentPosition(), stepperZ.currentPosition(),
-    config.stepsToMoveHead, config.maxSpeed, config.maxSpeedHead, wifiStatus, ipStr, currentSSID, rssi, config.forceAP ? 1 : 0, imuPresent ? 1 : 0, currentYawDegrees
+    "{\"state\":\"%s\",\"accumulatedWidth\":%.2f,\"areaWidth\":%.2f,\"areaLength\":%.2f,\"strokeSize\":%.2f,\"eSteps\":%.2f,\"turnSteps90\":%ld,\"nozzlePos\":%ld,\"robotX\":%ld,\"robotY\":%ld,\"stepsToMoveHead\":%ld,\"maxSpeed\":%.1f,\"maxSpeedHead\":%.1f,\"wifi_status\":%d,\"ip_address\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"forceAP\":%d,\"imuPresent\":%d,\"yaw\":%.2f,\"measL\":%.2f,\"measW\":%.2f,\"measS\":%.2f,\"lockedHeading\":%.2f,\"isHeadingLocked\":%d}",
+    stateStr, accumulatedWidth, config.areaWidth, config.areaLength, config.strokeSize, config.eSteps, config.turnSteps90, 0L, stepperY.currentPosition(), stepperX.currentPosition(),
+    config.stepsToMoveHead, config.maxSpeed, config.maxSpeedHead, wifiStatus, ipStr, currentSSID, rssi, config.forceAP ? 1 : 0, imuPresent ? 1 : 0, currentYawDegrees,
+    measuredLengthCm, measuredWidthCm, measuredStraightCm, targetHeadingDegrees, imuHeadingLock ? 1 : 0
   );
 }
 
 // Send JSON status over WiFi client connection
 void sendJsonStatus(WiFiClient &client) {
-  char buf[512];
+  char buf[1024];
   getStatusJson(buf, sizeof(buf));
   client.println(buf);
 }
 
 // Print JSON status to USB Serial for local server bridging
 void printJsonStatus() {
-  char buf[512];
+  char buf[1024];
   getStatusJson(buf, sizeof(buf));
   Serial.print("STATUS_JSON:");
   Serial.println(buf);
@@ -1602,6 +1736,13 @@ select{background:#21262d;color:#c9d1d9;border:1px solid rgba(255,255,255,0.1);p
     <span>Heading (Yaw):</span><span id="yaw-val" style="font-weight:bold; color:#38bdf8;">--&deg;</span>
   </div>
   <div class="status-row">
+    <span>Locked Yaw:</span>
+    <div style="display:flex; align-items:center; gap:8px;">
+      <span id="locked-yaw-val" style="font-weight:bold; color:#8b949e;">OFF</span>
+      <button onclick="sendCmd('/api/unlock_yaw')" style="padding:2px 8px; font-size:0.7rem; height:auto; min-height:0; background:rgba(255,255,255,0.1);">Release</button>
+    </div>
+  </div>
+  <div class="status-row">
     <span>Area Covered:</span><span id="laps">0.0 / 0.0</span>
   </div>
   <div class="progress-bar"><div id="progress" class="progress-fill"></div></div>
@@ -1609,26 +1750,43 @@ select{background:#21262d;color:#c9d1d9;border:1px solid rgba(255,255,255,0.1);p
   <div class="btn-grid" style="grid-template-columns: 1fr 1fr 1fr; margin-top:8px;">
     <button onclick="sendCmd('/api/start')" class="btn-start">START</button>
     <button onclick="sendCmd('/api/stop')" class="btn-stop">STOP</button>
-    <button onclick="sendCmd('/api/imu/rescan')" style="background:#8957e5; color:#fff; border-color:#a371f7;">RESCAN IMU</button>
+    <button onclick="sendCmd('/api/reset')" style="background:#e55757; color:#fff; border-color:#f77171;">RESET</button>
   </div>
 </div>
 
 <div class="card">
   <h2>Jog Control</h2>
   <div class="dpad">
-    <div></div>
+    <button onclick="jog('Q')" class="center-btn" style="background:rgba(255,255,255,0.08);color:#c9d1d9;">90&deg;<br>LEFT</button>
     <button id="btn-up">&#9650;</button>
-    <div></div>
+    <button onclick="jog('E')" class="center-btn" style="background:rgba(255,255,255,0.08);color:#c9d1d9;">90&deg;<br>RIGHT</button>
     <button id="btn-left">&#9664;</button>
     <button onclick="jog('A')" class="center-btn">TURN<br>360</button>
     <button id="btn-right">&#9654;</button>
-    <div></div>
+    <button onclick="jog('Z')" class="center-btn" style="background:rgba(255,255,255,0.08);color:#c9d1d9;">180&deg;<br>LEFT</button>
     <button id="btn-down">&#9660;</button>
-    <div></div>
+    <button onclick="jog('C')" class="center-btn" style="background:rgba(255,255,255,0.08);color:#c9d1d9;">180&deg;<br>RIGHT</button>
   </div>
   <div class="step-cfg">
     <span>Distance Travelled:</span>
     <span id="distanceTravelled" style="font-weight:bold; color:#58a6ff;">0.00 cm</span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Measurement Tools</h2>
+  <div class="btn-grid" style="margin-bottom:12px;">
+    <button onclick="sendCmd('/api/measure/area')" style="background:#0284c7; color:#fff; border-color:#38bdf8;">Meas Area (Btn A)</button>
+    <button onclick="sendCmd('/api/measure/straight')" style="background:#059669; color:#fff; border-color:#34d399;">Meas Str (Btn B)</button>
+  </div>
+  <div class="step-cfg">
+    <span>Meas Length:</span><span id="measL" style="font-weight:bold; color:#58a6ff;">0.00 cm</span>
+  </div>
+  <div class="step-cfg">
+    <span>Meas Width:</span><span id="measW" style="font-weight:bold; color:#58a6ff;">0.00 cm</span>
+  </div>
+  <div class="step-cfg">
+    <span>Meas Straight:</span><span id="measS" style="font-weight:bold; color:#34d399;">0.00 cm</span>
   </div>
 </div>
 
@@ -1654,6 +1812,10 @@ select{background:#21262d;color:#c9d1d9;border:1px solid rgba(255,255,255,0.1);p
     <span>Turn 90 Steps:</span>
     <input type="number" id="m-turn-steps" value="800" style="width:80px;background:#21262d;color:#c9d1d9;border:1px solid rgba(255,255,255,0.1);padding:6px;border-radius:4px;outline:none;" />
   </div>
+  <div class="step-cfg">
+    <span>Max Speed:</span>
+    <input type="number" id="m-max-speed" value="1000" style="width:80px;background:#21262d;color:#c9d1d9;border:1px solid rgba(255,255,255,0.1);padding:6px;border-radius:4px;outline:none;" />
+  </div>
   <div class="btn-grid" style="margin-top:12px;">
     <button onclick="saveCfg()" class="btn-start" style="grid-column: span 2;">Save Config</button>
   </div>
@@ -1667,7 +1829,8 @@ function saveCfg() {
     areaWidth: parseFloat(document.getElementById('m-area-width').value),
     strokeSize: parseFloat(document.getElementById('m-stroke-size').value),
     turnSteps90: parseInt(document.getElementById('m-turn-steps').value),
-    eSteps: parseFloat(document.getElementById('eSteps').value)
+    eSteps: parseFloat(document.getElementById('eSteps').value),
+    maxSpeed: parseFloat(document.getElementById('m-max-speed').value)
   };
   fetch('/api/config', {
     method: 'POST',
@@ -1766,6 +1929,15 @@ function updateStatus() {
       if(d.yaw !== undefined) {
         document.getElementById('yaw-val').innerHTML = d.yaw.toFixed(1) + '&deg;';
       }
+      if (d.isHeadingLocked !== undefined) {
+        if (d.isHeadingLocked) {
+          document.getElementById('locked-yaw-val').innerHTML = d.lockedHeading.toFixed(1) + '&deg;';
+          document.getElementById('locked-yaw-val').style.color = '#34d399';
+        } else {
+          document.getElementById('locked-yaw-val').innerText = 'OFF';
+          document.getElementById('locked-yaw-val').style.color = '#8b949e';
+        }
+      }
       document.getElementById('laps').innerText = (d.accumulatedWidth || 0).toFixed(1) + ' / ' + (d.areaWidth || 0).toFixed(1);
       const pct = d.areaWidth > 0 ? (d.accumulatedWidth / d.areaWidth) * 100 : 0;
       document.getElementById('progress').style.width = Math.min(Math.max(pct, 0), 100) + '%';
@@ -1776,6 +1948,7 @@ function updateStatus() {
       if (d.strokeSize && document.activeElement !== document.getElementById('m-stroke-size')) document.getElementById('m-stroke-size').value = d.strokeSize;
       if (d.turnSteps90 && document.activeElement !== document.getElementById('m-turn-steps')) document.getElementById('m-turn-steps').value = d.turnSteps90;
       if (d.eSteps && document.activeElement !== document.getElementById('eSteps')) document.getElementById('eSteps').value = d.eSteps;
+      if (d.maxSpeed && document.activeElement !== document.getElementById('m-max-speed')) document.getElementById('m-max-speed').value = d.maxSpeed;
 
       
       if (startPos !== null && d.robotY !== undefined) {
@@ -1784,6 +1957,14 @@ function updateStatus() {
           const travelledCm = travelledSteps / eSteps;
           document.getElementById('distanceTravelled').innerText = travelledCm.toFixed(2) + ' cm';
       }
+
+      function fmtDist(cm) {
+        if (Math.abs(cm) >= 1000) return (cm/100).toFixed(2) + ' m';
+        return cm.toFixed(2) + ' cm';
+      }
+      if (d.measL !== undefined) document.getElementById('measL').innerText = fmtDist(d.measL);
+      if (d.measW !== undefined) document.getElementById('measW').innerText = fmtDist(d.measW);
+      if (d.measS !== undefined) document.getElementById('measS').innerText = fmtDist(d.measS);
 
       drawVisualizer(d);
     })
