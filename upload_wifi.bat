@@ -40,7 +40,7 @@ if not "!USER_IP!"=="" (
 
 echo.
 echo Pushing firmware to http://!IP!/api/update ...
-curl.exe -X POST --data-binary "@build/water_pressure.ino.bin" "http://!IP!/api/update"
+curl.exe --connect-timeout 10 --max-time 60 -H "Expect:" -X POST --data-binary "@build/water_pressure.ino.bin" "http://!IP!/api/update"
 
 if %errorlevel% neq 0 (
     echo.
